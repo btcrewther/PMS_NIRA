@@ -1,0 +1,1945 @@
+---
+title: "Premenstrual symptom networks and candidate targets in female athletes and non-athlete controls: A network-based simulation study"
+author: "BTC"
+date: "2026-12-11"
+output: html_document
+---
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, fig.height=4, fig.width=7, fig.align="center", warning = FALSE, cache = TRUE, message = FALSE)
+```
+
+### 1. Study overview
+
+This study applied a network-based approach to characterise PMS symptom interactions and identify projected intervention targets in female athletes and non-athlete controls. Our first aim was to characterise and compare the structure of PMS symptom networks between groups. Our second aim was to simulate the projected effects of alleviating and aggravating individual symptoms in the athlete and control networks using NIRA. 
+
+### 2. Data preparation and sample characteristics
+
+#### Load packages
+```{r}
+# Load packages
+library(tidyverse)
+library(nodeIdentifyR)
+library(NIRApost)
+library(IsingFit)
+library(IsingSampler)
+library(qgraph)
+library(readxl)
+library(bootnet)
+library(patchwork)
+library(forcats)
+library(NetworkComparisonTest)
+
+stopifnot("analyticalNIRAtest" %in% getNamespaceExports("NIRApost"))
+```
+
+#### Load and combine data
+```{r}
+# Both files were filtered to ensure there were no missing PSST values. 
+
+# Load Excel files
+d_athletes <- as.data.frame(read_excel("d_athletes.xlsx"))
+d_controls <- as.data.frame(read_excel("d_controls.xlsx"))
+
+# Combine datasets
+d_all <- bind_rows(d_athletes %>% mutate(Group = "Athletes"),
+                   d_controls %>% mutate(Group = "Controls")) %>%
+
+  # Set factor levels
+  mutate(Group = factor(Group, levels = c("Controls", "Athletes")),
+         PMS = factor(PMS, levels = c("No", "Yes")) ) %>%
+
+  # Remove discipline and impact variables
+  select(-Discipline,
+         -Impact_work_eff_prod,
+         -Impact_coworker_relation,
+         -Impact_family_relation,
+         -Impact_social_life,
+         -Impact_home_respon  ) %>%
+
+  # Retain cases with complete symptom data; other variables may be missing
+  filter(if_all(1:14, ~ !is.na(.x))) %>%
+
+  # Binarize symptom variables (0 = absent; 1 = present)
+  mutate( across(1:14, ~ as.numeric(. > 0))  ) %>%
+
+  # Calculate total number of symptoms
+  mutate(N_symptoms = rowSums(across(1:14))  )
+```
+
+#### Variable (binary) distributions
+```{r fig.height=5, fig.width=15}
+# Plot PMS symptoms
+d_all %>%
+  select(Group, 1:14) %>%
+  pivot_longer(
+    cols = -Group,
+    names_to = "Symptom",
+    values_to = "Response"  ) %>%
+  mutate(Response = factor(Response, levels = c(0, 1))) %>%
+  ggplot(aes(x = Response, fill = Response)) +
+  geom_bar() +
+  facet_grid(Group ~ Symptom) +
+  scale_fill_manual(values = c("0" = "grey75", "1" = "#4DBBD5"),
+                    labels = c("Absent", "Present") ) +
+  labs(x = "Symptom status",
+       y = "Frequency",
+       fill = "Response" ) +
+  theme_classic() +
+  theme(legend.position = "bottom",
+    strip.text = element_text(face = "bold")  )
+```
+
+#### Variable (numeric) distributions
+```{r fig.height=12, fig.width=9}
+# Plot Age
+p1 <- ggplot(d_all, aes(x = Age)) +
+  geom_histogram(colour = "black",
+                 fill = "red"  ) +
+  facet_wrap(~ Group) +
+  scale_x_continuous(breaks = 0:14) +
+  labs(title = "Age", x = "Age", y = "Frequency"  ) +
+  theme_classic()
+
+p2 <- ggplot(d_all, aes(sample = Age)) +
+  geom_qq() +
+  geom_qq_line() +
+  facet_wrap(~ Group) +
+  labs(x = "Theoretical quantiles", y = "Sample quantiles") +
+  theme_classic() 
+
+# Plot Age menarche
+p3 <- ggplot(d_all, aes(x = Age_menarche)) +
+  geom_histogram(colour = "black",
+                 fill = "red"  ) +
+  facet_wrap(~ Group) +
+  scale_x_continuous(breaks = 0:14) +
+  labs(title = "Age menarche", x = "Age", y = "Frequency"  ) +
+  theme_classic()
+
+p4 <- ggplot(d_all, aes(sample = Age_menarche)) +
+  geom_qq() +
+  geom_qq_line() +
+  facet_wrap(~ Group) +
+  labs(x = "Theoretical quantiles", y = "Sample quantiles") +
+  theme_classic() 
+
+# Plot MC bleed length
+p5 <- ggplot(d_all, aes(x = MC_bleed_length)) +
+  geom_histogram(colour = "black",
+                 fill = "red"  ) +
+  facet_wrap(~ Group) +
+  scale_x_continuous(breaks = 0:14) +
+  labs(title = "MC bleeding length", x = "Age", y = "Frequency"  ) +
+  theme_classic()
+
+p6 <- ggplot(d_all, aes(sample = MC_bleed_length)) +
+  geom_qq() +
+  geom_qq_line() +
+  facet_wrap(~ Group) +
+  labs(x = "Theoretical quantiles", y = "Sample quantiles") +
+  theme_classic() 
+
+# Plot N_symptoms
+p7 <- ggplot(d_all, aes(x = N_symptoms)) +
+  geom_histogram(binwidth = 1,
+                 boundary = -0.5,
+                 colour = "black",
+                 fill = "red"  ) +
+  facet_wrap(~ Group) +
+  scale_x_continuous(breaks = 0:14) +
+  labs(title = "Total symptoms", x = "Number of symptoms", y = "Frequency") +
+  theme_classic()
+
+p8 <- ggplot(d_all, aes(sample = N_symptoms)) +
+  geom_qq() +
+  geom_qq_line() +
+  facet_wrap(~ Group) +
+  labs(x = "Theoretical quantiles", y = "Sample quantiles") +
+  theme_classic() 
+
+# Combine and print plots
+(p1 | p2) /
+(p3 | p4) /
+(p5 | p6) /
+(p7 | p8)
+```
+
+#### Descriptives and between-group (numeric) comparisons
+```{r echo=FALSE}
+# 1. Variables to compare ------------------------------------------------------
+vars_parametric <- c("Age_menarche", "MC_bleed_length")
+vars_nonparametric <- c("Age", "N_symptoms")
+
+# Ensure group ordering
+d_all <- d_all %>%
+  mutate(Group = factor(Group, levels = c("Controls", "Athletes")))
+
+# Helper function: descriptive statistics
+desc_stats <- function(data, variable) {
+
+  x <- data[[variable]]
+
+  c(Mean = mean(x, na.rm = TRUE),
+    SD = sd(x, na.rm = TRUE),
+    Median = median(x, na.rm = TRUE),
+    IQR = IQR(x, na.rm = TRUE))
+}
+
+# 2. Parametric comparisons: Welch t-test + Cohen's d --------------------------
+parametric_results <- map_dfr(vars_parametric, function(v) {
+
+  dat <- d_all %>%
+    select(Group, all_of(v)) %>%
+    drop_na()
+
+  # Group-specific data
+  athletes <- dat %>% filter(Group == "Athletes") %>% pull(all_of(v))
+  controls <- dat %>% filter(Group == "Controls") %>% pull(all_of(v))
+  pooled <- dat[[v]]
+
+  # Welch t-test
+  test <- t.test(athletes, controls, var.equal = FALSE)
+
+  # Pooled SD for Cohen's d
+  pooled_sd <- sqrt(
+    ((length(athletes) - 1) * var(athletes) +
+       (length(controls) - 1) * var(controls)) /
+      (length(athletes) + length(controls) - 2)  )
+  cohens_d <- (mean(athletes) - mean(controls)) / pooled_sd
+
+  # Descriptive statistics
+  tibble( Variable = v,
+    N_pooled = length(pooled),
+    Pooled = sprintf("%.2f (%.2f)",
+                     mean(pooled), sd(pooled)),
+    Athletes = sprintf("%.2f (%.2f)",
+                       mean(athletes), sd(athletes)),
+    Controls = sprintf("%.2f (%.2f)",
+                       mean(controls), sd(controls)),
+    Statistic = unname(test$statistic),
+    p = test$p.value,
+    Effect_size = cohens_d  )
+}) %>%
+  mutate(    p_FDR = p.adjust(p, method = "BH")  )
+
+# 3. Non-parametric comparisons: Wilcoxon + rank-biserial ----------------------
+nonparametric_results <- map_dfr(vars_nonparametric, function(v) {
+
+  dat <- d_all %>%
+    select(Group, all_of(v)) %>%
+    drop_na()
+
+  athletes <- dat %>% filter(Group == "Athletes") %>% pull(all_of(v))
+  controls <- dat %>% filter(Group == "Controls") %>% pull(all_of(v))
+  pooled <- dat[[v]]
+
+  # Wilcoxon rank-sum test W = Mann-Whitney test U
+  test <- wilcox.test(
+    athletes, controls,
+    exact = FALSE,
+    correct = TRUE  )
+
+  # Rank-biserial correlation (Athletes vs Controls)
+  comparisons <- outer(athletes, controls, "-")
+
+  rank_biserial <- (
+    sum(comparisons > 0) - sum(comparisons < 0)
+  ) / length(comparisons)
+
+  # Descriptive statistics
+  tibble(
+    Variable = v,
+    N_pooled = length(pooled),
+    Pooled = sprintf("%.2f (%.2f)",
+                     mean(pooled), sd(pooled)),
+    Athletes = sprintf("%.2f (%.2f)",
+                       mean(athletes), sd(athletes)),
+    Controls = sprintf("%.2f (%.2f)",
+                       mean(controls), sd(controls)),
+    Median_IQR_pooled = sprintf("%.2f (%.2f)",
+                                median(pooled), IQR(pooled)),
+    Median_IQR_athletes = sprintf("%.2f (%.2f)",
+                                  median(athletes), IQR(athletes)),
+    Median_IQR_controls = sprintf("%.2f (%.2f)",
+                                  median(controls), IQR(controls)),
+    Statistic = unname(test$statistic),
+    p = test$p.value,
+    Effect_size = rank_biserial
+  )
+}) %>%
+  mutate(    p_FDR = p.adjust(p, method = "BH")  )
+
+# 4. Format results ------------------------------------------------------------
+
+# Parametric table
+table_parametric <- parametric_results %>%
+  mutate(
+    Statistic = round(Statistic, 2),
+    Effect_size = round(Effect_size, 2),
+    p = signif(p, 3),
+    p_FDR = signif(p_FDR, 3)  )
+
+# Non-parametric table
+table_nonparametric <- nonparametric_results %>%
+  mutate(
+    Statistic = round(Statistic, 2),
+    Effect_size = round(Effect_size, 2),
+    p = signif(p, 3),
+    p_FDR = signif(p_FDR, 3)  )
+
+# Print tables
+knitr::kable(table_parametric,
+             digits = 3,
+             caption = "Parametric comparisons: Athletes v Controls")
+
+knitr::kable(table_nonparametric,
+             digits = 3,
+             caption = "Non-parametric comparisons: Athletes v Controls")
+```
+
+#### Descriptives and between-group (categorical) comparisons
+```{r echo=FALSE}
+# Categorical variables
+factor_vars <- c(
+  "PMS",
+  "HC_use",
+  "MC_heavy_bleed",
+  "Age_menarche_cat",
+  "MC_bleed_length_cat")
+
+# 1. Frequency and percentage by group
+factor_counts <- map_dfr(factor_vars, function(v) {
+
+  # Create dataset for the current variable
+  dat <- d_all %>%
+    select(Group, all_of(v)) %>%
+    drop_na()
+
+  # Calculate frequencies and percentages
+  result <- dat %>%
+    count(Group, Category = .data[[v]]) %>%
+    group_by(Group) %>%
+    mutate(
+      Percentage = 100 * n / sum(n)
+    ) %>%
+    ungroup() %>%
+    mutate(Variable = v)
+
+  return(result)
+}) %>%
+
+  # Reshape into athlete and control columns
+  select(Variable, Category, Group, n, Percentage) %>%
+  pivot_wider(
+    names_from = Group,
+    values_from = c(n, Percentage),
+    names_glue = "{Group}_{.value}",
+    values_fill = 0
+  ) %>%
+
+  # Format n (%)
+  mutate(
+    Controls = sprintf(
+      "%d (%.1f)", Controls_n, Controls_Percentage
+    ),
+    Athletes = sprintf(
+      "%d (%.1f)", Athletes_n, Athletes_Percentage
+    )
+  ) %>%
+  select(Variable, Category, Controls, Athletes)
+
+# 2. Chi-square tests and Cramer's V
+factor_tests <- purrr::map_dfr(factor_vars, function(v) {
+
+  # Create complete-case dataset for current variable
+  dat <- d_all %>%
+    select(Group, all_of(v)) %>%
+    drop_na()
+
+  # Contingency table
+  tab <- table(dat[[v]], dat$Group)
+
+  # Pearson chi-square test
+  chi <- suppressWarnings(
+    chisq.test(tab, correct = FALSE)
+  )
+
+  # Simulated p-value if expected cell frequency < 5
+  if (any(chi$expected < 5)) {
+
+    test <- suppressWarnings(
+      chisq.test(
+        tab,
+        correct = FALSE,
+        simulate.p.value = TRUE,
+        B = 10000  )  )
+
+  } else {
+    test <- chi
+  }
+
+  # Cramer's V
+  n_total <- sum(tab)
+
+  cramers_v <- sqrt(
+    as.numeric(chi$statistic) /
+      (n_total * min(nrow(tab) - 1, ncol(tab) - 1))  )
+
+  # Return results
+  tibble(
+    Variable = v,
+    N = n_total,
+    Chi2 = as.numeric(chi$statistic),
+    p = test$p.value,
+    Cramers_V = cramers_v  )
+
+}) %>%
+
+  # FDR correction across six comparisons
+  mutate(
+    p_FDR = p.adjust(p, method = "BH")
+  )
+
+# 3. Combine descriptive and inferential results
+table_factors <- factor_counts %>%
+  left_join(factor_tests, by = "Variable") %>%
+  group_by(Variable) %>%
+  mutate(
+    Chi2 = if_else(row_number() == 1, Chi2, NA_real_),
+    p = if_else(row_number() == 1, p, NA_real_),
+    p_FDR = if_else(row_number() == 1, p_FDR, NA_real_),
+    Cramers_V = if_else(
+      row_number() == 1, Cramers_V, NA_real_
+    )
+  ) %>%
+  ungroup() %>%
+  mutate(
+    Chi2 = round(Chi2, 2),
+    p = signif(p, 3),
+    p_FDR = signif(p_FDR, 3),
+    Cramers_V = round(Cramers_V, 2)  ) %>%
+  select(Variable, Category, Controls, Athletes,
+         Chi2, p, p_FDR, Cramers_V  )
+
+# Print final table
+knitr::kable(table_factors,
+             digits = 3,
+             caption = "Factor comparisons: Athletes v Controls")
+```
+
+### 3. PMS symptom prevalence
+
+#### Between-group differences in symptom prevalence
+```{r echo=FALSE}
+## Symptom prevalence ----------------------------------------------------------
+symptoms <- names(d_all)[1:14]
+prev_results <- map_dfr(symptoms, function(v){
+
+  tab <- table(Group = d_all$Group,
+               Present = factor(d_all[[v]] > 0,
+                     levels = c(FALSE, TRUE),
+                     labels = c("No", "Yes")) )
+  test <- chisq.test(tab)
+
+  ath_yes <- tab["Athletes","Yes"]
+  ath_n   <- sum(tab["Athletes",])
+
+  con_yes <- tab["Controls","Yes"]
+  con_n   <- sum(tab["Controls",])
+
+  ath_ci <- prop.test(ath_yes, ath_n)$conf.int
+  con_ci <- prop.test(con_yes, con_n)$conf.int
+  
+  pool_yes <- ath_yes + con_yes
+  pool_n   <- ath_n + con_n
+  pool_ci  <- prop.test(pool_yes, pool_n)$conf.int
+
+  tibble(Symptom = v,
+         
+         Pooled_n = pool_yes,
+         Pooled_total = pool_n,
+         Pooled_pct = pool_yes / pool_n * 100,
+         Pooled_low = pool_ci[1] * 100,
+         Pooled_high = pool_ci[2] * 100,
+
+         Athlete_n = ath_yes,
+         Athlete_total = ath_n,
+         Athlete_pct = ath_yes / ath_n * 100,
+         Athlete_low = ath_ci[1] * 100,
+         Athlete_high = ath_ci[2] * 100,
+
+         Control_n = con_yes,
+         Control_total = con_n,
+         Control_pct = con_yes / con_n * 100,
+         Control_low = con_ci[1] * 100,
+         Control_high = con_ci[2] * 100,
+
+         Chi2 = unname(test$statistic),
+         Cramers_V = sqrt(unname(test$statistic) / sum(tab)),
+         p = test$p.value  )
+
+}) %>%
+  mutate( p_FDR = p.adjust(p, method = "BH")  )
+
+# Tabled results
+prev_table <- prev_results %>%
+  mutate(Pooled = sprintf("%d (%.1f)", Pooled_n, Pooled_pct),
+         Athlete = sprintf("%d (%.1f)", Athlete_n, Athlete_pct),
+         Control = sprintf("%d (%.1f)", Control_n, Control_pct),
+         Chi2 = round(Chi2, 2),
+         Cramers_V = round(Cramers_V, 2),
+         p = ifelse(p < 0.001, "<0.001", sprintf("%.3f", p)),
+         p_FDR = ifelse(p_FDR < 0.001, "<0.001", sprintf("%.3f", p_FDR))) %>%
+  select(Symptom,
+         Pooled,
+         Athlete,
+         Control,
+         Chi2,
+         p_FDR,
+         Cramers_V) %>%
+  as.data.frame()
+
+# Print results
+knitr::kable(prev_table,
+             digits = 3,
+             caption = "Prevalence table for each symptom across athletes and controls")
+```
+
+#### Visualise symptom prevalence by group
+```{r echo=FALSE, fig.height=5, fig.width=7.5}
+
+# Sample sizes
+nA <- nrow(d_athletes)
+nC <- nrow(d_controls)
+
+# Domain colours (same as network plots)
+domain_cols <- c(Affective = "red",
+                 Behavioral = "#4DBBD5",
+                 Cognitive = "pink",
+                 Somatic = "yellow")
+
+# Full symptom labels
+symptom_labels <- c("Anger/irritability",
+                    "Anxiety/tension",
+                    "Tearful/increased sensitivity to rejection",
+                    "Depressed mood/hopelessness",
+                    "Decreased interest in work activities",
+                    "Decreased interest in home activities",
+                    "Decreased interest in social activities",
+                    "Difficulty concentrating",
+                    "Fatigue/lack of energy",
+                    "Overeating/food cravings",
+                    "Insomnia",
+                    "Hypersomnia (needing more sleep)",
+                    "Feeling overwhelmed or out of control",
+                    "Physical symptoms")
+
+names(symptom_labels) <- symptoms
+
+# Domain for each symptom (same order as symptom_labels)
+domains <- c("Affective",
+             "Affective",
+             "Affective",
+             "Affective",
+             "Behavioral",
+             "Behavioral",
+             "Behavioral",
+             "Cognitive",
+             "Cognitive",
+             "Behavioral",
+             "Somatic",
+             "Somatic",
+             "Affective",
+             "Somatic")
+
+# Desired plotting order
+desired_order <- c("Anger/irritability",
+                   "Anxiety/tension",
+                   "Tearful/increased sensitivity to rejection",
+                   "Depressed mood/hopelessness",
+                   "Feeling overwhelmed or out of control",
+                   
+                   "Decreased interest in work activities",
+                   "Decreased interest in home activities",
+                   "Decreased interest in social activities",
+                   "Overeating/food cravings",
+                   
+                   "Difficulty concentrating",
+                   "Fatigue/lack of energy",
+                   
+                   "Insomnia",
+                   "Hypersomnia (needing more sleep)",
+                   "Physical symptoms")
+
+# Create plotting data.frame
+forest_df <- prev_results %>%
+  mutate(Athlete_prop = Athlete_pct / 100,
+         Control_prop = Control_pct / 100,
+         diff = Athlete_pct - Control_pct,
+         se = sqrt(Athlete_prop * (1 - Athlete_prop) / nA +
+                Control_prop * (1 - Control_prop) / nC) * 100,
+         low = diff - 1.96 * se,
+         high = diff + 1.96 * se,
+         Symptom_label = symptom_labels[Symptom],
+         Domain = domains)
+
+forest_df$Symptom_label <- factor(forest_df$Symptom_label,
+                                  levels = rev(desired_order))
+
+# Forest plot
+ggplot(forest_df, aes(diff, Symptom_label)) +
+  geom_vline(xintercept = 0,  linetype = 2,  colour = "grey50"  ) +
+  geom_errorbarh(aes(xmin = low, xmax = high),
+    height = 0.18,
+    linewidth = 0.6,
+    colour = "black"  ) +
+
+  geom_point(aes(fill = Domain),
+    shape = 21,
+    size = 3,
+    colour = "black",
+    stroke = 0.5  ) +
+
+  scale_fill_manual(values = domain_cols) +
+  guides(fill = "none") +
+  annotate("text", x = -12,    y = Inf,
+    label = "\u2190 Controls higher",
+    size = 4,
+    vjust = 1.8  ) +
+
+  annotate("text", x = 10,    y = Inf,
+    label = "    Athletes higher \u2192",
+    size = 4,
+    vjust = 1.8  ) +
+
+  ## Domain headings
+  annotate("text", x = 18,  y = 14,
+  label = "Affective",
+  fontface = "bold",
+  hjust = 0,
+  size = 3.5) +
+
+annotate("text", x = 18,  y = 9,
+  label = "Behavioral",
+  fontface = "bold",
+  hjust = 0,
+  size = 3.5) +
+
+annotate("text", x = 18,  y = 5.15,
+  label = "Cognitive",
+  fontface = "bold",
+  hjust = 0,
+  size = 3.5) +
+
+annotate( "text", x = 18,  y = 3.05,
+  label = "Somatic",
+  fontface = "bold",
+  hjust = 0,
+  size = 3.5) +
+
+# Light grey separators between domains
+annotate("segment", x = -24, xend = 27,
+  y = 14.5, yend = 14.5,
+  colour = "black",
+  linewidth = 0.5) +
+  
+annotate("segment", x = -24, xend = 27,
+  y = 9.5, yend = 9.5,
+  colour = "grey85",
+  linewidth = 0.5) +
+
+annotate("segment", x = -24, xend = 27,
+  y = 5.5, yend = 5.5,
+  colour = "grey85",
+  linewidth = 0.5) +
+
+annotate("segment", x = -24, xend = 27,
+  y = 3.5, yend = 3.5,
+  colour = "grey85",
+  linewidth = 0.5) +
+  scale_y_discrete(expand = expansion(mult = c(0.02, 0.15)) ) +
+  coord_cartesian(xlim = c(-22, 24), clip = "off") +
+  labs(x = "Difference in prevalence (%)", y = NULL ) +
+  theme_classic() +
+  theme(plot.margin = margin(t = 25, r = 80, b = 10, l = 10)  )
+
+# Save
+ggsave("Results/fig1.tiff", 
+       width = 18, 
+       height = 14, 
+       units = "cm")
+```
+
+### 4. Symptom network estimation and comparison
+
+#### Network data preparation
+```{r echo=FALSE}
+# Athletes: binarise symptom variables
+d_netA <- d_athletes %>%
+  select(1:14) %>%
+  filter(if_all(everything(), ~ !is.na(.x))) %>%
+  mutate(across(everything(), ~ as.integer(.x > 0)))
+
+# Controls: binarise symptom variables
+d_netC <- d_controls %>%
+  select(1:14) %>%
+  filter(if_all(everything(), ~ !is.na(.x))) %>%
+  mutate(across(everything(), ~ as.integer(.x > 0)))
+
+# New column names (I1, I2, etc) for athletes & controls
+stopifnot(identical(colnames(d_netA)[1:14],
+                    colnames(d_netC)[1:14]))
+
+new_names <- paste0("I", 1:14)
+orig_names <- setNames(colnames(d_netA)[1:14], new_names)
+
+colnames(d_netA)[1:14] <- new_names
+colnames(d_netC)[1:14] <- new_names
+
+# Create symptom labels for plotting
+symptom_labels <- c("Anger/irritability",
+                    "Anxiety/tension",
+                    "Tearful/sensitive to rejection",
+                    "Depressed mood/hopelessness",
+                    "Decreased interest in work",
+                    "Decreased interest in home",
+                    "Decreased interest in social",
+                    "Difficulty concentrating",
+                    "Fatigue/lack of energy",
+                    "Overeating/food cravings",
+                    "Insomnia",
+                    "Hypersomnia",
+                    "Feeling overwhelmed",
+                    "Physical symptoms")
+
+# Assign legend name by Groups
+Groups <- c("Affective",  # I1
+            "Affective",  # I2
+            "Affective",  # I3
+            "Affective",  # I4
+            "Behavioral", # I5
+            "Behavioral", # I6
+            "Behavioral", # I7
+            "Cognitive",  # I8
+            "Cognitive",  # I9
+            "Behavioral", # I10
+            "Somatic",    # I11
+            "Somatic",    # I12
+            "Affective",  # I13
+            "Somatic")    # I14
+
+Groups <- factor(Groups, 
+                 levels = c("Affective","Behavioral", "Cognitive", "Somatic"))
+
+domain_cols <- c(Affective = "red",
+                 Behavioral = "#4DBBD5",
+                 Cognitive = "pink",
+                 Somatic = "yellow")
+```
+
+#### Simulate baseline and decompose direct-indirect contributions 
+```{r}
+# Summarise the simulated baseline
+summarise_nira_baseline <- function(sim_samples, group) {
+  baseline <- as.matrix(sim_samples[[1]])
+  tibble(Group = group,
+         n_simulated = nrow(baseline),
+         mean_symptoms = mean(rowSums(baseline)),
+         sd_symptoms = sd(rowSums(baseline))  )
+}
+
+summarise_nira_prevalence <- function(sim_samples, group, item_names) {
+
+  baseline <- as.matrix(sim_samples[[1]])
+
+  if (ncol(baseline) != length(item_names)) {
+    stop("Number of simulated symptoms does not match item_names.")
+  }
+
+  tibble(Group = group,
+         Item = item_names,
+         simulated_prevalence = colMeans(baseline)  )
+}
+
+# Decompose the total-score change into the directly manipulated symptom
+# and the change across all remaining symptoms.
+decompose_nira <- function(sim_samples, group, intervention) {
+  baseline <- as.matrix(sim_samples[[1]])
+
+  purrr::map_dfr(seq_len(ncol(baseline)), function(j) {
+    post <- as.matrix(sim_samples[[j + 1]])
+
+    direct_change <- mean(post[, j]) - mean(baseline[, j])
+    indirect_change <- mean(rowSums(post[, -j, drop = FALSE])) -
+      mean(rowSums(baseline[, -j, drop = FALSE]))
+
+    tibble(Group = group,
+           Intervention = intervention,
+           Node = colnames(baseline)[j],
+           direct_change = direct_change,
+           indirect_change = indirect_change,
+           total_change = direct_change + indirect_change)
+  })
+}
+```
+
+#### Observed symptom distribution for model calibration 
+```{r}
+# Descriptive quantities from the observed complete-case network samples.
+observed_prevalence <- bind_rows(
+  d_netA %>% summarise(across(everything(), mean)) %>% mutate(Group = "Athletes"),
+  d_netC %>% summarise(across(everything(), mean)) %>% mutate(Group = "Controls")
+) %>%
+  pivot_longer(-Group, names_to = "Item", values_to = "Prevalence")
+
+observed_total_scores <- bind_rows(
+  d_netA %>% mutate(Group = "Athletes"),
+  d_netC %>% mutate(Group = "Controls")) %>%
+  mutate(N_symptoms = rowSums(across(starts_with("I")))) %>%
+  group_by(Group) %>%
+  summarise(n = n(),
+            mean = mean(N_symptoms),
+            sd = sd(N_symptoms),
+            median = median(N_symptoms),
+            IQR = IQR(N_symptoms),
+            .groups = "drop"  )
+
+# Print results
+knitr::kable(observed_total_scores,
+             digits = 3,
+             caption = "Observed total scores among athletes and controls")
+```
+
+#### Ising network estimation: Athletes
+```{r fig.height=6, fig.width=10}
+# Convert to matrices for IsingFit
+net_matA <- as.matrix(d_netA)
+stopifnot(all(net_matA %in% c(0, 1)), !anyNA(net_matA))
+
+# Create the Ising network
+ising_net <- IsingFit(net_matA,
+                      family = "binomial",
+                      AND = TRUE,
+                      gamma = 0.25,
+                      plot = FALSE)
+
+# Plot the network
+net_graph <- qgraph(ising_net$weiadj,
+                fade = FALSE,
+                legend = TRUE,
+                nodeNames = symptom_labels,
+                groups = Groups,
+                color = domain_cols,
+                legend.cex = 0.6,
+                mar = c(1, 1, 2, 4),
+                vsize = 6,
+                bg = "white",
+                layout = "spring",
+                title = expression(bold("2A") ~ " Athletes"),
+                title.cex = 1.5)
+
+# Extract a common layout
+layout_common <- net_graph$layout 
+
+# Save the already-created network plot
+tiff("Results/Athletes_NW.tiff",
+     width = 26, height = 16, units = "cm",
+     res = 300, compression = "lzw", type = "cairo")
+print(net_graph)
+dev.off()
+```
+
+#### Centrality plot: Athletes
+```{r fig.height=3.2, fig.width=1.9}
+# better plot
+fig2b <- centralityPlot(net_graph,
+                        scale = "z-scores",
+                        include = c("Strength"),
+                        orderBy = "Strength")
+
+# save plot
+ggsave("Results/Athletes_NWS.tiff", 
+       height = 3, 
+       width = 2,
+       units = "cm")
+```
+
+#### Network stability: Athletes
+```{r A-stability, eval = FALSE}
+set.seed(2025)
+bootA <- bootnet(estimateNetwork(net_matA,
+                                 default = "IsingFit",
+                                 tuning = 0.25),
+                 nBoots = 2000, #Final 2000
+                 type = "case")
+saveRDS(bootA, "bootA.rds")
+
+# Non-parametric bootstrap for edge-weight accuracy (95% CIs).
+set.seed(2026)
+bootA_edges <- bootnet(estimateNetwork(net_matA, 
+                                       default = "IsingFit", 
+                                       tuning = 0.25),
+                       nBoots = 2000, #Final 2000
+                       type = "nonparametric",
+                       statistics = "edge")
+saveRDS(bootA_edges, "bootA_edges.rds")
+```
+
+#### Stability results: Athletes
+```{r}
+bootA <- readRDS("bootA.rds")
+corStability(bootA)
+
+bootA_edges <- readRDS("bootA_edges.rds")
+plot(bootA_edges, labels = FALSE, order = "sample")
+```
+
+#### Plot NIRA intervention (2-SD) results: Athletes
+```{r fig.width = 5.5, fig.height = 3}
+# Extract thresholds for NIRA
+ewmat <- ising_net[["weiadj"]]
+thresvct <- ising_net[["thresholds"]]
+
+# Simulate networks with alleviating interventions
+set.seed(1234)
+sr_all <- simulateResponses(ewmat,
+                             thresvct,
+                             "alleviating",
+                             2)
+ss_all <- calculateSumScores(sr_all)
+long_all <- prepareDFforPlottingAndANOVA(ss_all)
+plot_all <- plotSumScores(long_all, 
+                          "alleviating")
+
+# Simulate networks with aggravating interventions
+set.seed(1234)
+sr_agg <- simulateResponses(ewmat,
+                             thresvct,
+                             "aggravating",
+                             2)
+ss_agg <- calculateSumScores(sr_agg)
+long_agg <- prepareDFforPlottingAndANOVA(ss_agg)
+plot_agg <- plotSumScores(long_agg, 
+                          "aggravating")
+
+baseline_A <- summarise_nira_baseline(sr_all, "Athletes")
+baseline_A_prevalence <- summarise_nira_prevalence(sr_all, 
+                                                   "Athletes",
+                                                   colnames(d_netA))
+
+# Direct versus indirect changes in total symptom counts.
+# Each intervention list contains the baseline sample first, followed by
+# one sample for each symptom-specific threshold shift.
+decomp_A_all <- decompose_nira(sr_all, 
+                               "Athletes", 
+                               "Alleviating")
+decomp_A_agg <- decompose_nira(sr_agg, 
+                               "Athletes", 
+                               "Aggravating")
+
+# NIRApost: permutation tests with false-discovery-rate correction
+stats_all <- permutationNIRAtest(long_all, 
+                                 method = "fdr")
+stats_agg <- permutationNIRAtest(long_agg, 
+                                 method = "fdr")
+
+# Tabular results and plots
+knitr::kable(stats_all$stat,
+             digits = 3,
+             caption = "Table of projected alleviating effects")
+
+knitr::kable(stats_agg$stat,
+             digits = 3,
+             caption = "Table of projected aggravating effects")
+
+# Generate individual plots
+plotMeanNIRA(stats_all, "alleviating")
+plotMeanNIRA(stats_agg, "aggravating")
+```
+
+#### Ising network estimation: Controls
+```{r fig.height=6, fig.width=10}
+# Convert matrices for IsingFit
+net_matC <- as.matrix(d_netC)
+stopifnot(all(net_matC %in% c(0, 1)), !anyNA(net_matC))
+
+# Create the Ising network
+ising_net1 <- IsingFit(net_matC,
+                      family = "binomial",
+                      AND = TRUE,
+                      gamma = 0.25,
+                      plot = FALSE)
+
+# Plot the network
+net_graph1 <- qgraph(ising_net1$weiadj,
+                fade = FALSE,
+                legend = TRUE,
+                nodeNames = symptom_labels,
+                groups = Groups,
+                color = domain_cols,
+                legend.cex = 0.6,
+                mar = c(1, 1, 2, 4),
+                vsize = 6,
+                bg = "white",
+                layout = layout_common,
+                title = expression(bold("2C") ~ " Controls"),
+                title.cex = 1.5)
+
+# Save the already-created network plot
+tiff("Results/Controls_NW.tiff",
+     width = 26, height = 16, units = "cm",
+     res = 300, compression = "lzw", type = "cairo")
+print(net_graph1)
+dev.off()
+```
+
+#### Centrality plot: Controls
+```{r fig.height=3.2, fig.width=1.9}
+# better plot
+fig2d <- centralityPlot(net_graph1,
+                        scale = "z-scores",
+                        include = c("Strength"),
+                        orderBy = "Strength") 
+
+# save plot
+ggsave("Results/Controls_NWS.tiff", 
+       height = 3, 
+       width = 2,
+       units = "cm")
+```
+
+#### Network stability: Controls
+```{r C-stability, eval = FALSE}
+set.seed(2025)
+bootC <- bootnet(estimateNetwork(net_matC,
+                                 default = "IsingFit",
+                                 tuning = 0.25),
+                 nBoots = 2000, #Final 2000
+                 type = "case")
+saveRDS(bootC, "bootC.rds")
+
+# Non-parametric bootstrap for edge-weight accuracy (95% CIs).
+set.seed(2026)
+bootC_edges <- bootnet(estimateNetwork(net_matC, 
+                                       default = "IsingFit", 
+                                       tuning = 0.25),
+                       nBoots = 2000, #Final 2000
+                       type = "nonparametric",
+                       statistics = "edge")
+saveRDS(bootC_edges, "bootC_edges.rds")
+```
+
+#### Stability results: Controls
+```{r}
+bootC <- readRDS("bootC.rds")
+corStability(bootC)
+
+bootC_edges <- readRDS("bootC_edges.rds")
+plot(bootC_edges, labels = FALSE, order = "sample")
+```
+
+#### Plot NIRA intervention (2-SD) results: Controls
+```{r fig.width = 5.5, fig.height = 3}
+# Extract thresholds for NIRA
+ewmat <- ising_net1[["weiadj"]]
+thresvct <- ising_net1[["thresholds"]]
+
+# Simulate networks with alleviating interventions
+set.seed(1234)
+sr_all <- simulateResponses(ewmat,
+                             thresvct,
+                             "alleviating",
+                             2)
+ss_all <- calculateSumScores(sr_all)
+long_all <- prepareDFforPlottingAndANOVA(ss_all)
+plot_all <- plotSumScores(long_all, 
+                          "alleviating")
+
+# Simulate networks with aggravating interventions
+set.seed(1234)
+sr_agg <- simulateResponses(ewmat,
+                             thresvct,
+                             "aggravating",
+                             2)
+ss_agg <- calculateSumScores(sr_agg)
+long_agg <- prepareDFforPlottingAndANOVA(ss_agg)
+plot_agg <- plotSumScores(long_agg, 
+                          "aggravating")
+
+decomp_C_all <- decompose_nira(sr_all, 
+                               "Controls", 
+                               "Alleviating")
+decomp_C_agg <- decompose_nira(sr_agg, 
+                               "Controls", 
+                               "Aggravating")
+
+# NIRApost: permutation tests with false-discovery-rate correction
+stats_all <- permutationNIRAtest(long_all, 
+                                 method = "fdr")
+stats_agg <- permutationNIRAtest(long_agg, 
+                                 method = "fdr")
+
+# Tabular results and plots
+knitr::kable(stats_all$stat,
+             digits = 3,
+             caption = "Table of projected alleviating effects")
+
+knitr::kable(stats_agg$stat,
+             digits = 3,
+             caption = "Table of projected aggravating effects")
+
+# Generate individual plots
+plotMeanNIRA(stats_all, "alleviating")
+plotMeanNIRA(stats_agg, "aggravating")
+```
+
+### 5. Additional network checks and comparisons
+
+#### Network density and edge characteristics
+```{r echo=FALSE}
+# Number of possible undirected edges for 14 symptoms
+n_nodes <- 14
+possible_edges <- n_nodes * (n_nodes - 1) / 2
+
+# Extract adjacency/weight matrices
+W_athletes <- ising_net$weiadj
+W_controls <- ising_net1$weiadj
+
+# Count retained (non-zero) edges
+n_edges_athletes <- sum(
+  upper.tri(W_athletes) & W_athletes != 0
+)
+
+n_edges_controls <- sum(
+  upper.tri(W_controls) & W_controls != 0
+)
+
+# Calculate network density
+density_athletes <- n_edges_athletes / possible_edges
+density_controls <- n_edges_controls / possible_edges
+
+# Summary table
+network_summary <- tibble(
+  Group = c("Athletes", "Controls"),
+  Edges = c(n_edges_athletes, n_edges_controls),
+  Possible_edges = possible_edges,
+  Density_pct = c(density_athletes, density_controls) * 100) %>%
+  mutate(Density_pct = round(Density_pct, 1))
+
+network_summary
+```
+
+#### NIRA baseline calibration and direct/indirect effects
+```{r}
+# Compare the observed symptom-count distribution with the model-implied
+# baseline generated from the fitted Ising model.
+baseline_comparison <- bind_rows(
+  tibble(Group = "Athletes",
+         observed_mean = mean(rowSums(as.matrix(d_netA))),
+         observed_sd = sd(rowSums(as.matrix(d_netA))) ),
+  tibble(Group = "Controls",
+         observed_mean = mean(rowSums(as.matrix(d_netC))),
+         observed_sd = sd(rowSums(as.matrix(d_netC)))  )  ) %>%
+  left_join(bind_rows(baseline_A,
+                      summarise_nira_baseline(sr_all, "Controls")    ) %>%
+      transmute(Group, simulated_mean = mean_symptoms,
+                simulated_sd = sd_symptoms),
+      by = "Group")
+baseline_comparison
+
+# Combine simulated baseline prevalence estimates
+simulated_prevalence <- bind_rows(
+  baseline_A_prevalence,
+  summarise_nira_prevalence(
+    sr_all, "Controls", colnames(d_netC)  ))
+
+# Compare observed and simulated prevalence
+prevalence_comparison <- observed_prevalence %>%
+  rename(observed_prevalence = Prevalence) %>%
+  left_join(
+    simulated_prevalence,
+    by = c("Group", "Item")  ) %>%
+  mutate(
+    prevalence_difference =
+      simulated_prevalence - observed_prevalence  )
+
+# Print results
+knitr::kable(prevalence_comparison,
+             digits = 3,
+             caption = "Differences between simulated and observed prevalence")
+
+# Direct change is the change in the manipulated symptom itself.
+# Indirect change is the change in the sum of all remaining symptoms.
+# Add symptom identifiers to each decomposition result
+add_symptom_id <- function(x, symptom_names) {
+
+  if (nrow(x) != length(symptom_names)) {
+    stop("Number of decomposition rows does not match number of symptoms.")
+  }
+
+  x %>%
+    mutate(Node = symptom_names, .before = 1)
+}
+
+# Restore symptom identifiers
+decomp_A_all <- add_symptom_id(decomp_A_all, colnames(d_netA))
+decomp_A_agg <- add_symptom_id(decomp_A_agg, colnames(d_netA))
+
+decomp_C_all <- add_symptom_id(decomp_C_all, colnames(d_netC))
+decomp_C_agg <- add_symptom_id(decomp_C_agg, colnames(d_netC))
+
+# Combine all decomposition results
+direct_indirect_results <- bind_rows(
+  decomp_A_all,
+  decomp_A_agg,
+  decomp_C_all,
+  decomp_C_agg) %>%
+  select(Group, Intervention, Node,
+         direct_change, indirect_change, total_change)
+
+# Print results
+knitr::kable(direct_indirect_results,
+             digits = 3,
+             caption = "Direct and indirect contributions to simulated changes in total symptom counts")
+```
+
+#### Between-group comparison of binary networks
+```{r nct1, eval = FALSE}
+# Permutation-based network comparison
+set.seed(2025)
+NCT_results <- NCT(data1 = net_matA,
+                   data2 = net_matC,
+                   gamma = 0.25,        # EBIC tuning used in IsingFit
+                   it = 5000, 
+                   binary.data = TRUE,
+                   paired = FALSE,
+                   weighted = TRUE,
+                   test.edges = TRUE,
+                   p.adjust.methods = "fdr",
+                   test.centrality = FALSE,
+                  progressbar = FALSE)
+saveRDS(NCT_results, "NCT_results.rds")
+```
+
+#### Retrieve results
+```{r}
+# Retrieve fdr-corrected results
+NCT_results <- readRDS("NCT_results.rds")
+summary(NCT_results)
+```
+
+#### Sensitivity analysis: comparison of ordinal networks
+```{r nct2, eval = FALSE}
+# Sensitivity analysis retaining the original four-category PSST responses.
+# This uses polychoric correlations and EBICglasso rather than dichotomising
+# mild, moderate and severe responses into a single "present" category.
+
+# Prepare ordinal data
+d_ordA <- d_athletes %>%
+  select(1:14) %>%
+  drop_na()
+
+d_ordC <- d_controls %>%
+  select(1:14) %>%
+  drop_na()
+
+# Check that variables have the expected ordinal values
+stopifnot(
+  all(unlist(d_ordA) %in% 0:3),
+  all(unlist(d_ordC) %in% 0:3),
+  identical(names(d_ordA), names(d_ordC)))
+
+# Rename variables to match manuscript terminology
+names(d_ordA) <- paste0("I", 1:14)
+names(d_ordC) <- paste0("I", 1:14)
+
+# Confirm matching variable names and ordering
+stopifnot(identical(names(d_ordA), names(d_ordC)))
+
+# Estimate ordinal networks
+ordinal_netA <- estimateNetwork(d_ordA,
+                                default = "EBICglasso",
+                                corMethod = "cor_auto",
+                                tuning = 0.25)
+
+ordinal_netC <- estimateNetwork(d_ordC,
+                                default = "EBICglasso",
+                                corMethod = "cor_auto",
+                                tuning = 0.25)
+
+# Permutation-based network comparison
+set.seed(2030)
+NCT_ordinal <- NCT(data1 = as.matrix(d_ordA),
+                   data2 = as.matrix(d_ordC),
+                   it = 5000,
+                   binary.data = FALSE,
+                   paired = FALSE,
+                   weighted = TRUE,
+                   test.edges = TRUE,
+                   p.adjust.methods = "fdr",
+                   test.centrality = FALSE,
+                   progressbar = FALSE)
+saveRDS(NCT_ordinal, "NCT_ordinal.rds")
+```
+
+#### Retrieve results
+```{r}
+# Retrieve fdr-corrected results
+NCT_ordinal <- readRDS("NCT_ordinal.rds")
+summary(NCT_ordinal)
+```
+
+#### Sensitivity analysis: comparison of age-matched binary networks
+```{r nct3, eval = FALSE}
+# Sensitivity analysis to reduce the age imbalance between independently
+# recruited cohorts. This does not remove recruitment-period or setting effects.
+symptom_vars <- names(d_athletes)[1:14]
+
+match_data <- d_all %>%
+  select(Group, Age, all_of(symptom_vars)) %>%
+  drop_na()
+
+age_match <- MatchIt::matchit(Group ~ Age,
+                              data = match_data,
+                              method = "nearest",
+                              distance = "glm",
+                              ratio = 1,
+                              replace = FALSE)
+
+summary(age_match)
+matched_data <- MatchIt::match.data(age_match)
+
+net_matA_age <- matched_data %>%
+  filter(Group == "Athletes") %>%
+  select(all_of(symptom_vars)) %>%
+  as.matrix()
+
+net_matC_age <- matched_data %>%
+  filter(Group == "Controls") %>%
+  select(all_of(symptom_vars)) %>%
+  as.matrix()
+
+colnames(net_matA_age) <- paste0("I", seq_len(ncol(net_matA_age)))
+colnames(net_matC_age) <- paste0("I", seq_len(ncol(net_matC_age)))
+
+stopifnot(nrow(net_matA_age) == nrow(net_matC_age),
+          identical(colnames(net_matA_age), colnames(net_matC_age)))
+
+# Age-matched comparisons
+set.seed(2029)
+NCT_age_matched <- NCT(data1 = net_matA_age,
+                       data2 = net_matC_age,
+                       gamma = 0.25,
+                       it = 5000, # Final 5000
+                       binary.data = TRUE,
+                       paired = FALSE,
+                       weighted = TRUE,
+                       test.edges = TRUE,
+                       p.adjust.methods = "fdr",
+                       test.centrality = FALSE,
+                       progressbar = FALSE)
+saveRDS(NCT_age_matched, "NCT_age_matched.rds")
+```
+
+#### Retrieve results
+```{r}
+# Retrieve fdr-corrected results
+NCT_age_matched <- readRDS("NCT_age_matched.rds")
+summary(NCT_age_matched)
+```
+
+### 6. Analytical NIRA and robustness assessment
+
+#### Exact analytical NIRA estimation
+```{r}
+# Exact analytical NIRApost workflow. 
+# This calculates expected symptom activation by enumerating
+# all possible Ising states, avoiding Monte Carlo error.
+
+# Estimate Ising networks
+fit_A_analytical <- estimateNetwork(net_matA,
+                                    default = "IsingFit",
+                                    rule = "AND",
+                                    tuning = 0.25)
+
+fit_C_analytical <- estimateNetwork(net_matC,
+                                    default = "IsingFit",
+                                    rule = "AND",
+                                    tuning = 0.25)
+
+# Exact analytical NIRA: Athletes
+analytic_A_all <- analyticalNIRAtest(data = as.data.frame(d_netA),
+                                     perturbation_type = "alleviating",
+                                     edge_weights = fit_A_analytical$graph,
+                                     thresholds = fit_A_analytical$intercepts,
+                                     amount_of_SDs_perturbation = 2)
+
+analytic_A_agg <- analyticalNIRAtest(data = as.data.frame(d_netA),
+                                     perturbation_type = "aggravating",
+                                     edge_weights = fit_A_analytical$graph,
+                                     thresholds = fit_A_analytical$intercepts,
+                                     amount_of_SDs_perturbation = 2)
+
+# Exact analytical NIRA: Controls
+analytic_C_all <- analyticalNIRAtest(data = as.data.frame(d_netC),
+                                     perturbation_type = "alleviating",
+                                     edge_weights = fit_C_analytical$graph,
+                                     thresholds = fit_C_analytical$intercepts,
+                                     amount_of_SDs_perturbation = 2)
+
+analytic_C_agg <- analyticalNIRAtest(data = as.data.frame(d_netC),
+                                     perturbation_type = "aggravating",
+                                     edge_weights = fit_C_analytical$graph,
+                                     thresholds = fit_C_analytical$intercepts,
+                                     amount_of_SDs_perturbation = 2)
+```
+
+#### Node and model alignment checks
+```{r}
+# J Pers. 2026 Feb 21;94(4):758–761. doi: 10.1111/jopy.70057
+# Correction to “Comparing NIRA and Traditional Network Approaches: A Study Case # With Antisocial Personality Disorder Traits”
+
+# Athletes: compare Ising network nodes with NIRA input variables
+ising_nodes <- colnames(fit_A_analytical$graph)
+nira_nodes  <- colnames(d_netA)
+
+# Check whether names and order match
+identical(ising_nodes, nira_nodes)
+
+# Display any discrepancies
+data.frame(Position = seq_along(ising_nodes),
+           Ising = ising_nodes,
+           NIRA = nira_nodes,
+           Match = ising_nodes == nira_nodes)
+
+# Controls: compare Ising network nodes with NIRA input variables
+ising_nodes <- colnames(fit_C_analytical$graph)
+nira_nodes  <- colnames(d_netC)
+
+# Check whether names and order match
+identical(ising_nodes, nira_nodes)
+
+# Display any discrepancies
+data.frame(Position = seq_along(ising_nodes),
+           Ising = ising_nodes,
+           NIRA = nira_nodes,
+           Match = ising_nodes == nira_nodes)
+```
+
+#### Analytical effect estimates
+```{r}
+# Combine exact analytical NIRA effect estimates
+exact_results <- bind_rows(
+  analytic_A_all$stat %>%
+    mutate(Group = "Athletes", Intervention = "Alleviating"),
+
+  analytic_A_agg$stat %>%
+    mutate(Group = "Athletes", Intervention = "Aggravating"),
+
+  analytic_C_all$stat %>%
+    mutate(Group = "Controls", Intervention = "Alleviating"),
+
+  analytic_C_agg$stat %>%
+    mutate(Group = "Controls", Intervention = "Aggravating")
+) %>%
+  rename(
+    Node = node,
+    `Mean activation` = mean_activation,
+    `Effect` = effect,
+    `Glass' d` = glass_d
+  ) %>%
+  select(
+    Group, Intervention, Node,
+    `Mean activation`, Effect, `Glass' d`
+  ) %>%
+  arrange(Group, Intervention, Node)
+
+# Display combined table
+knitr::kable(
+  exact_results,
+  digits = 3,
+  caption = "Exact analytical NIRA intervention effects by group and intervention")
+```
+
+#### Bootstrap assessment
+```{r eval = FALSE}
+# Bootstrap resampling is conducted separately using
+# analyticalStabilityNIRAtest() to quantify sampling uncertainty.
+
+# Athletes: alleviating
+nira_boot_A_all <- analyticalStabilityNIRAtest(
+  data = as.data.frame(d_netA),
+  perturbation_type ="alleviating",
+  edge_weights = fit_A_analytical$graph,
+  thresholds = fit_A_analytical$intercepts,
+  amount_of_SDs_perturbation = 2,
+  nReps = 1000,  # Final 1000
+  method = "fdr",
+  seed = 2025,
+  parallel = FALSE)
+saveRDS(nira_boot_A_all, "nira_boot_A_all.rds")
+
+# Athletes: aggravating
+nira_boot_A_agg <- analyticalStabilityNIRAtest(
+  data = as.data.frame(d_netA),
+  perturbation_type = "aggravating",
+  edge_weights = fit_A_analytical$graph,
+  thresholds = fit_A_analytical$intercepts,
+  amount_of_SDs_perturbation = 2,
+  nReps = 1000,  # Final 1000
+  method = "fdr",
+  seed = 2025,
+  parallel = FALSE)
+saveRDS(nira_boot_A_agg, "nira_boot_A_agg.rds")
+
+# Controls: alleviating
+nira_boot_C_all <- analyticalStabilityNIRAtest(
+  data = as.data.frame(d_netC),
+  perturbation_type = "alleviating",
+  edge_weights = fit_C_analytical$graph,
+  thresholds = fit_C_analytical$intercepts,
+  amount_of_SDs_perturbation = 2,
+  nReps = 1000,  # Final 1000
+  method = "fdr",
+  seed = 2025,
+  parallel = FALSE)
+saveRDS(nira_boot_C_all, "nira_boot_C_all.rds")
+
+# Controls: aggravating
+nira_boot_C_agg <- analyticalStabilityNIRAtest(
+  data = as.data.frame(d_netC),
+  perturbation_type = "aggravating",
+  edge_weights = fit_C_analytical$graph,
+  thresholds = fit_C_analytical$intercepts,
+  amount_of_SDs_perturbation = 2,
+  nReps = 1000,  # Final 1000
+  method = "fdr",
+  seed = 2025,
+  parallel = FALSE)
+saveRDS(nira_boot_C_agg, "nira_boot_C_agg.rds")
+```
+
+#### Bootstrap effect summaries
+```{r}
+# Athlete_all summaries
+nira_boot_A_all <- readRDS("nira_boot_A_all.rds")
+boot_table_A_all <- nira_boot_A_all$stat %>%
+  as.data.frame() %>%
+  dplyr::select(
+    node,
+    mean_activation,
+    effect,
+    glass_d,
+    se_effect,
+    ci_effect_lower,
+    ci_effect_upper,
+    p,
+    p.adjust)
+
+knitr::kable(boot_table_A_all,
+             digits = 3,
+             caption = "Athletes: bootstrap alleviating effects")
+
+# Athlete_agg summaries
+nira_boot_A_agg <- readRDS("nira_boot_A_agg.rds")
+boot_table_A_agg <- nira_boot_A_agg$stat %>%
+  as.data.frame() %>%
+  dplyr::select(
+    node,
+    mean_activation,
+    effect,
+    glass_d,
+    se_effect,
+    ci_effect_lower,
+    ci_effect_upper,
+    p,
+    p.adjust)
+
+knitr::kable(boot_table_A_agg,
+             digits = 3,
+             caption = "Athletes: bootstrap aggravating effects")
+
+# Control_all summaries
+nira_boot_C_all <- readRDS("nira_boot_C_all.rds")
+boot_table_C_all <- nira_boot_C_all$stat %>%
+  as.data.frame() %>%
+  dplyr::select(
+    node,
+    mean_activation,
+    effect,
+    glass_d,
+    se_effect,
+    ci_effect_lower,
+    ci_effect_upper,
+    p,
+    p.adjust)
+
+knitr::kable(boot_table_C_all,
+             digits = 3,
+             caption = "Controls: bootstrap alleviating effects")
+
+# Control_agg summaries
+nira_boot_C_agg <- readRDS("nira_boot_C_agg.rds")
+boot_table_C_agg <- nira_boot_C_agg$stat %>%
+  as.data.frame() %>%
+  dplyr::select(
+    node,
+    mean_activation,
+    effect,
+    glass_d,
+    se_effect,
+    ci_effect_lower,
+    ci_effect_upper,
+    p,
+    p.adjust)
+
+knitr::kable(boot_table_C_agg,
+             digits = 3,
+             caption = "Controls: bootstrap aggravating effects")
+```
+
+#### Intervention ranking stability
+```{r}
+# Function to extract ranking percentages
+extract_rankings <- function(nira_object, group_label, intervention_label,
+                             max_rank = 14) {
+
+  nira_object$stat %>%
+    as.data.frame() %>%
+    dplyr::select(
+      node,
+      dplyr::all_of(paste0("percenttop_", 1:max_rank))    ) %>%
+    tidyr::pivot_longer(
+      cols = starts_with("percenttop_"),
+      names_to = "Rank",
+      values_to = "Percentage"    ) %>%
+    mutate(
+      Rank = factor(
+        Rank,
+        levels = paste0("percenttop_", 1:max_rank),
+        labels = paste0("Rank ", 1:max_rank)      ),
+      Group = group_label,
+      Intervention = intervention_label
+    )
+}
+
+# Extract all four sets of results
+rank_A_all <- extract_rankings( nira_boot_A_all, "Athletes", "Alleviating")
+rank_A_agg <- extract_rankings(nira_boot_A_agg, "Athletes", "Aggravating")
+rank_C_all <- extract_rankings(nira_boot_C_all, "Controls", "Alleviating")
+rank_C_agg <- extract_rankings(nira_boot_C_agg, "Controls", "Aggravating")
+
+# Function to plot ranking frequencies
+plot_rankings <- function(data, plot_title = NULL) {
+
+  ggplot(data, aes(x = Percentage,
+                   y = fct_rev(factor(node, levels = unique(node))),
+                   fill = Rank) ) +
+    geom_col(position = "fill",  width = 0.9) +
+    scale_x_continuous(
+      labels = scales::percent_format(),
+      breaks = seq(0, 1, 0.25),
+      expand = c(0, 0)    ) +
+    scale_fill_manual(values = hcl.colors(14, palette = "Spectral"),
+  labels = paste("Rank", 1:14)) +
+    labs(title = plot_title,
+      x = "Cumulative Occurrence Percentage Across Simulation Repetitions",
+      y = "Node",
+      fill = "Rank") +
+    theme_classic() +
+    theme(axis.text = element_text(colour = "black"),
+          axis.title = element_text(colour = "black"),
+          legend.title = element_text(size = 11),
+          legend.text = element_text(size = 10),
+          plot.title = element_text(face = "bold", size = 12))
+}
+
+# Generate plots
+p_A_all <- plot_rankings(rank_A_all, "Athletes: Alleviating")
+p_A_agg <- plot_rankings(rank_A_agg, "Athletes: Aggravating")
+p_C_all <- plot_rankings(rank_C_all, "Controls: Alleviating")
+p_C_agg <- plot_rankings(rank_C_agg, "Controls: Aggravating")
+
+# Display
+p_A_all
+p_A_agg
+p_C_all
+p_C_agg
+```
+
+#### Between-group contrasts in intervention effects
+```{r}
+# Extract node-specific estimates and bootstrap standard errors
+get_nira_effects <- function(analytic_result,
+                             bootstrap_result,
+                             group_label) {
+
+  # Extract analytical estimates
+  analytic <- as.data.frame(analytic_result$stat)
+
+  # Extract bootstrap statistics
+  boot <- as.data.frame(bootstrap_result$stat)
+
+  # Standardise node identifiers
+  get_node <- function(x) {
+
+    if ("Node" %in% names(x)) {
+      x
+    } else if ("node" %in% names(x)) {
+      dplyr::rename(x, Node = node)
+    } else if (!is.null(rownames(x)) &&
+               !identical(rownames(x),
+                          as.character(seq_len(nrow(x))))) {
+      tibble::rownames_to_column(x, var = "Node")
+    } else {
+      stop("Node labels are missing.")
+    }
+  }
+
+  analytic <- get_node(analytic)
+  boot <- get_node(boot)
+
+  # Check required columns
+  if (!all(c("effect", "mean_activation") %in% names(analytic))) {
+    stop("Analytical results must contain effect and mean_activation.")
+  }
+
+  if (!"se_effect" %in% names(boot)) {
+    stop("Bootstrap results must contain se_effect.")
+  }
+
+  # Check node correspondence
+  if (!setequal(analytic$Node, boot$Node)) {
+    stop("Node identifiers do not match between analytical and bootstrap results.")
+  }
+
+  # Combine analytical estimates with bootstrap SEs
+  analytic %>%
+    dplyr::select(Node, effect, mean_activation) %>%
+    dplyr::left_join(
+      boot %>% dplyr::select(Node, se_effect),
+      by = "Node"
+    ) %>%
+    dplyr::mutate(Group = group_label)
+}
+
+
+# Calculate between-group contrasts
+compare_nira_groups <- function(analytic_A,
+                                analytic_C,
+                                bootstrap_A,
+                                bootstrap_C,
+                                intervention_label) {
+
+  effects_A <- get_nira_effects(
+    analytic_A, bootstrap_A, "Athletes"
+  )
+
+  effects_C <- get_nira_effects(
+    analytic_C, bootstrap_C, "Controls"
+  )
+
+  full_join(
+    effects_A %>%
+      select(Node,
+             effect_A = effect,
+             activation_A = mean_activation,
+             se_A = se_effect),
+
+    effects_C %>%
+      select(Node,
+             effect_C = effect,
+             activation_C = mean_activation,
+             se_C = se_effect),
+
+    by = "Node"
+  ) %>%
+    mutate(
+      Intervention = intervention_label,
+
+      # Difference between analytical intervention effects
+      difference_A_minus_C = effect_A - effect_C,
+
+      # Standard error of the independent-group contrast
+      se_difference = sqrt(se_A^2 + se_C^2),
+
+      # Wald statistic and two-sided p-value
+      z = difference_A_minus_C / se_difference,
+      p = 2 * pnorm(-abs(z)),
+
+      # 95% Wald confidence interval
+      ci_lower = difference_A_minus_C -
+        qnorm(0.975) * se_difference,
+
+      ci_upper = difference_A_minus_C +
+        qnorm(0.975) * se_difference
+    ) %>%
+    group_by(Intervention) %>%
+    mutate(
+      p_adjusted = p.adjust(p, method = "BH")
+    ) %>%
+    ungroup() %>%
+    arrange(p_adjusted)
+}
+
+
+# Alleviating interventions
+group_contrast_all <- compare_nira_groups(analytic_A_all,
+                                          analytic_C_all,
+                                          nira_boot_A_all,
+                                          nira_boot_C_all,
+                                          "Alleviating")
+
+# Aggravating interventions
+group_contrast_agg <- compare_nira_groups(analytic_A_agg,
+                                          analytic_C_agg,
+                                          nira_boot_A_agg,
+                                          nira_boot_C_agg,
+                                          "Aggravating")
+
+
+# Combine results
+group_contrast_results <- bind_rows(group_contrast_all,
+                                    group_contrast_agg)
+
+# Display results
+knitr::kable(group_contrast_results %>%
+    select(Intervention, Node,
+           effect_A, 
+           effect_C,
+           difference_A_minus_C,
+           se_difference,
+           ci_lower, ci_upper,
+           z, p, p_adjusted),
+    digits = 3,
+    caption = "Between-group contrasts in analytical NIRA intervention effects")
+```
+
+#### Sensitivity analysis: NIRA 1-SD intervention: Athletes
+```{r}
+# Extract thresholds for NIRA
+ewmat <- ising_net[["weiadj"]]
+thresvct <- ising_net[["thresholds"]]
+
+# Simulate networks with alleviating interventions
+set.seed(1234)
+sr_all <- simulateResponses(ewmat,
+                             thresvct,
+                             "alleviating",
+                             1)   # 1SD
+ss_all <- calculateSumScores(sr_all)
+long_all <- prepareDFforPlottingAndANOVA(ss_all)
+plot_all <- plotSumScores(long_all, "alleviating")
+
+# Simulate networks with aggravating interventions
+set.seed(1234)
+sr_agg <- simulateResponses(ewmat,
+                             thresvct,
+                             "aggravating",
+                             1)
+ss_agg <- calculateSumScores(sr_agg)
+long_agg <- prepareDFforPlottingAndANOVA(ss_agg)
+plot_agg <- plotSumScores(long_agg, "aggravating")
+
+# Prep for next stage.
+decomp_A_all <- decompose_nira(sr_all,
+                               "Athletes",
+                               "Alleviating")
+decomp_A_agg <- decompose_nira(sr_agg,
+                               "Athletes",
+                               "Aggravating")
+
+# NIRApost: permutation tests with false-discovery-rate correction
+stats_all <- permutationNIRAtest(long_all, method = "fdr")
+stats_agg <- permutationNIRAtest(long_agg, method = "fdr")
+```
+
+#### Extract / plot results
+```{r fig.width = 5.5, fig.height = 3}
+# Tabular results and plots
+knitr::kable(stats_all$stat, digits =3,
+             caption = "Table of projected alleviating effects")
+
+knitr::kable(stats_agg$stat, digits =3, 
+             caption = "Table of projected aggravating effects")
+
+# Generate individual plots
+plotMeanNIRA(stats_all, "alleviating")
+plotMeanNIRA(stats_agg, "aggravating")
+```
+
+#### Sensitivity analysis: NIRA 1-SD intervention: Controls
+```{r}
+# Extract thresholds for NIRA
+ewmat <- ising_net1[["weiadj"]]
+thresvct <- ising_net1[["thresholds"]]
+
+# Simulate networks with alleviating interventions
+set.seed(1234)
+sr_all <- simulateResponses(ewmat,
+                             thresvct,
+                             "alleviating",
+                             1)   # 1SD
+ss_all <- calculateSumScores(sr_all)
+long_all <- prepareDFforPlottingAndANOVA(ss_all)
+plot_all <- plotSumScores(long_all, "alleviating")
+
+# Simulate networks with aggravating interventions
+set.seed(1234)
+sr_agg <- simulateResponses(ewmat,
+                             thresvct,
+                             "aggravating",
+                             1)
+ss_agg <- calculateSumScores(sr_agg)
+long_agg <- prepareDFforPlottingAndANOVA(ss_agg)
+plot_agg <- plotSumScores(long_agg, "aggravating")
+
+# Prep for next stage.
+decomp_C_all <- decompose_nira(sr_all, 
+                               "Controls",
+                               "Alleviating")
+decomp_C_agg <- decompose_nira(sr_agg,
+                               "Controls",
+                               "Aggravating")
+
+# NIRApost: permutation tests with false-discovery-rate correction
+stats_all <- permutationNIRAtest(long_all, method = "fdr")
+stats_agg <- permutationNIRAtest(long_agg, method = "fdr")
+```
+
+#### Extract / plot results
+```{r fig.width = 5.5, fig.height = 3}
+# Tabular results and plots
+# Tabular results and plots
+knitr::kable(stats_all$stat, digits = 3, 
+             caption = "Table of projected alleviating effects")
+
+knitr::kable(stats_agg$stat, digits = 3, 
+             caption = "Table of projected aggravating effects")
+
+# Generate individual plots
+plotMeanNIRA(stats_all, "alleviating")
+plotMeanNIRA(stats_agg, "aggravating")
+```
+
+### 7. Computational reproducibility
+
+#### R and R package versions
+```{r}
+# Record package and R versions used for the final analysis.
+R.version.string
+sessionInfo()
+
+packageVersion("tidyverse")
+packageVersion("nodeIdentifyR")
+packageVersion("NIRApost")
+packageVersion("IsingFit")
+packageVersion("IsingSampler")
+packageVersion("qgraph")
+packageVersion("readxl")
+packageVersion("bootnet")
+packageVersion("patchwork")
+packageVersion("forcats")
+packageVersion("NetworkComparisonTest")
+```
+
